@@ -1,0 +1,9 @@
+sherpa-onnx>=1.12
+sounddevice>=0.5
+numpy
+keyboard>=0.13
+pystray>=0.19
+pillow>=10
+huggingface_hub
+winotify>=1.1
+pyinstaller>=6
