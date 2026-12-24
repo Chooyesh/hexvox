@@ -44,14 +44,18 @@ def _open_attempts(device=None):
         if device is not None and device in inputs:
             inputs.remove(device)
         inputs.sort(key=lambda i: (pref(i), i))
-        for i in inputs[:12]:  # bound the scan
+        for i in inputs[:14]:  # bound the scan
             d = devs[i]
             dr = int(d.get("default_samplerate") or SAMPLE_RATE)
-            yield (i, SAMPLE_RATE, 1, 0)
+            mc = max(1, int(d.get("max_input_channels") or 1))
+            # WASAPI shared mode needs the device's NATIVE rate (and often its mix
+            # channel count); 16 kHz is rejected with "Invalid sample rate". So try
+            # native rate first (mono, then stereo), 16 kHz only as a last resort.
+            yield (i, dr, 1, 0)
+            if mc >= 2:
+                yield (i, dr, 2, 0)
             if dr != SAMPLE_RATE:
-                yield (i, dr, 1, 0)
-            if d["max_input_channels"] >= 2:
-                yield (i, SAMPLE_RATE, 2, 0)
+                yield (i, SAMPLE_RATE, 1, 0)
     except Exception:  # noqa: BLE001
         pass
 
