@@ -19,21 +19,59 @@ def _err_text(e: Exception) -> str:
     return f"{name}(code={code}): {e}"
 
 
-def probe_input(device=None) -> tuple[bool, str]:
-    """Try to open+close an input stream. Returns (ok, error_text).
+def _open_attempts(device=None):
+    """Yield (device, rate, channels, blocksize) combos to try, most-likely-first.
 
-    This both reveals device/privacy problems and makes Windows register the
-    app under Settings -> Privacy -> Microphone -> desktop apps.
+    Starts with the exact legacy request (so healthy machines are unchanged), then
+    falls back across host APIs (WASAPI > DirectSound > MME > WDM-KS) and parameters
+    (default period blocksize=0, native sample rate, 2-channel) — this self-heals on
+    fragile drivers like Intel Smart Sound (SST) over MME (MME error 11).
     """
+    yield (device, SAMPLE_RATE, 1, BLOCK)
+    yield (device, SAMPLE_RATE, 1, 0)
     try:
-        with sd.InputStream(
-            samplerate=SAMPLE_RATE, blocksize=BLOCK, channels=1,
-            dtype="float32", device=device,
-        ):
-            pass
-        return True, ""
-    except Exception as e:  # noqa: BLE001
-        return False, _err_text(e)
+        devs = sd.query_devices()
+        has = sd.query_hostapis()
+
+        def hname(i):
+            return has[devs[i]["hostapi"]]["name"]
+
+        def pref(i):
+            n = hname(i)
+            return 0 if "WASAPI" in n else 1 if "DirectSound" in n else 2 if "MME" in n else 3
+
+        inputs = [i for i, d in enumerate(devs) if d["max_input_channels"] > 0]
+        if device is not None and device in inputs:
+            inputs.remove(device)
+        inputs.sort(key=lambda i: (pref(i), i))
+        for i in inputs[:12]:  # bound the scan
+            d = devs[i]
+            dr = int(d.get("default_samplerate") or SAMPLE_RATE)
+            yield (i, SAMPLE_RATE, 1, 0)
+            if dr != SAMPLE_RATE:
+                yield (i, dr, 1, 0)
+            if d["max_input_channels"] >= 2:
+                yield (i, SAMPLE_RATE, 2, 0)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def probe_input(device=None) -> tuple[bool, str]:
+    """Try to open+close an input stream over the fallback matrix. Returns (ok, detail).
+
+    This reveals device/driver/privacy problems and makes Windows register the app
+    under Settings -> Privacy -> Microphone -> desktop apps.
+    """
+    last = "no input devices"
+    for dev, rate, ch, block in _open_attempts(device):
+        try:
+            with sd.InputStream(samplerate=rate, blocksize=block, channels=ch,
+                                dtype="float32", device=dev):
+                pass
+            return True, f"ok[dev={dev} r={rate} c={ch} b={block}]"
+        except Exception as e:  # noqa: BLE001
+            last = f"[dev={dev} r={rate} c={ch} b={block}] {_err_text(e)}"
+    return False, last
 
 
 def log_diagnostics(device=None) -> None:
@@ -76,11 +114,19 @@ class Recorder:
         self.levels = collections.deque([0.0] * N_BINS, maxlen=N_BINS)
         self.recording = False
         self.last_error = ""
+        self._capture_rate = SAMPLE_RATE
 
     def _callback(self, indata, frames, t, status):
         if status:
             log.debug("audio status: %s", status)
-        mono = indata[:, 0].astype(np.float32, copy=True)
+        ch0 = indata[:, 0].astype(np.float32, copy=True)
+        if self._capture_rate and self._capture_rate != SAMPLE_RATE and frames > 1:
+            n_out = int(round(frames * SAMPLE_RATE / self._capture_rate))
+            mono = np.interp(np.linspace(0, frames - 1, n_out), np.arange(frames), ch0).astype(np.float32)
+        else:
+            mono = ch0
+        if mono.size == 0:
+            return
         self._chunks.append(mono)
         # log-spaced spectrum bins for the overlay meter
         win = mono * np.hanning(len(mono))
@@ -101,24 +147,31 @@ class Recorder:
             return True
         self._chunks = []
         self.levels = collections.deque([0.0] * N_BINS, maxlen=N_BINS)
-        try:
-            self._stream = sd.InputStream(
-                samplerate=SAMPLE_RATE,
-                blocksize=BLOCK,
-                channels=1,
-                dtype="float32",
-                device=self.device,
-                callback=self._callback,
-            )
-            self._stream.start()
+        errs = []
+        for dev, rate, ch, block in _open_attempts(self.device):
+            st = None
+            try:
+                st = sd.InputStream(samplerate=rate, blocksize=block, channels=ch,
+                                    dtype="float32", device=dev, callback=self._callback)
+                st.start()
+            except Exception as e:  # noqa: BLE001
+                if st is not None:
+                    try:
+                        st.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                errs.append(f"[dev={dev} r={rate} c={ch} b={block}] {_err_text(e)}")
+                continue
+            self._stream = st
+            self._capture_rate = rate
             self.last_error = ""
-        except Exception as e:  # noqa: BLE001
-            self.last_error = _err_text(e)
-            log.error("mic open failed device=%r -> %s", self.device, self.last_error)
-            self._stream = None
-            return False
-        self.recording = True
-        return True
+            log.info("mic opened: device=%r rate=%d ch=%d block=%d", dev, rate, ch, block)
+            self.recording = True
+            return True
+        self._stream = None
+        self.last_error = " | ".join(errs[-3:]) if errs else "no candidates"
+        log.error("mic open failed after %d attempts; last: %s", len(errs), self.last_error)
+        return False
 
     def stop(self) -> np.ndarray | None:
         """Stop capture and return mono float32 samples (may be empty)."""
