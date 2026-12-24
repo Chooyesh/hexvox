@@ -7,3 +7,5 @@ pillow>=10
 huggingface_hub
 winotify>=1.1
 pyinstaller>=6
+onnxruntime>=1.17
+tokenizers>=0.19,<1.0

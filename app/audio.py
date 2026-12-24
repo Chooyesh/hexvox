@@ -12,6 +12,62 @@ BLOCK = 160  # 10 ms
 N_BINS = 24  # overlay columns
 
 
+def _err_text(e: Exception) -> str:
+    """Full error description incl. PortAudio code, for the log."""
+    code = getattr(e, "error_code", None)
+    name = type(e).__name__
+    return f"{name}(code={code}): {e}"
+
+
+def probe_input(device=None) -> tuple[bool, str]:
+    """Try to open+close an input stream. Returns (ok, error_text).
+
+    This both reveals device/privacy problems and makes Windows register the
+    app under Settings -> Privacy -> Microphone -> desktop apps.
+    """
+    try:
+        with sd.InputStream(
+            samplerate=SAMPLE_RATE, blocksize=BLOCK, channels=1,
+            dtype="float32", device=device,
+        ):
+            pass
+        return True, ""
+    except Exception as e:  # noqa: BLE001
+        return False, _err_text(e)
+
+
+def log_diagnostics(device=None) -> None:
+    """Dump the whole audio environment to the log so it can be sent for
+    remote debugging of 'no microphone' issues."""
+    log.info("=== AUDIO DIAGNOSTICS begin ===")
+    try:
+        pa_ver = getattr(sd, "get_portaudio_version", lambda: "?")()
+        log.info("sounddevice=%s portaudio=%s numpy=%s",
+                 sd.__version__, pa_ver, np.__version__)
+    except Exception as e:  # noqa: BLE001
+        log.warning("version query failed: %s", _err_text(e))
+    try:
+        log.info("default.device=%s", sd.default.device)
+    except Exception as e:  # noqa: BLE001
+        log.warning("default.device failed: %s", _err_text(e))
+    try:
+        log.info("hostapis: %s",
+                 [(i, h["name"]) for i, h in enumerate(sd.query_hostapis())])
+        devs = sd.query_devices()
+        log.info("devices total=%d", len(devs))
+        for i, d in enumerate(devs):
+            log.info("  [%d] in=%d out=%d hostapi=%r name=%r default=%s",
+                     i, d["max_input_channels"], d["max_output_channels"],
+                     d["hostapi"], d["name"],
+                     (i == sd.default.device[0], i == sd.default.device[1]))
+    except Exception as e:  # noqa: BLE001
+        log.error("query_devices failed: %s", _err_text(e))
+    ok, err = probe_input(device)
+    log.info("probe_input(device=%r) -> %s %s",
+             device, "OK" if ok else "FAIL", err)
+    log.info("=== AUDIO DIAGNOSTICS end ===")
+
+
 class Recorder:
     def __init__(self, device=None):
         self.device = device
@@ -19,6 +75,7 @@ class Recorder:
         self._chunks: list[np.ndarray] = []
         self.levels = collections.deque([0.0] * N_BINS, maxlen=N_BINS)
         self.recording = False
+        self.last_error = ""
 
     def _callback(self, indata, frames, t, status):
         if status:
@@ -54,8 +111,10 @@ class Recorder:
                 callback=self._callback,
             )
             self._stream.start()
+            self.last_error = ""
         except Exception as e:  # noqa: BLE001
-            log.exception("mic open failed")
+            self.last_error = _err_text(e)
+            log.error("mic open failed device=%r -> %s", self.device, self.last_error)
             self._stream = None
             return False
         self.recording = True

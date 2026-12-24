@@ -13,6 +13,7 @@ DEFAULTS = {
     "hold_ms": 350,                # hold the combo this long before recording starts (0 = instant)
     "model": "gigaam-multilingual",
     "num_threads": 2,
+    "punct_level": "balanced",      # off | eco | balanced | max
     "audio_device": None,           # sounddevice index; None = default mic
     "autostart": False,
     "beep": True,                   # short blip on record start/stop

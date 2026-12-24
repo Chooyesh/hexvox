@@ -13,7 +13,7 @@ import winsound
 from pathlib import Path
 
 import paths
-from paths import LOG_FILE, ensure_single_instance
+from paths import LOG_FILE, DESKTOP_LOG, ensure_single_instance
 
 
 def _trace(msg: str):
@@ -28,14 +28,16 @@ def _trace(msg: str):
 
 _trace("module import begin")
 from config import Config, set_autostart, get_autostart
-from audio import Recorder
+from audio import Recorder, log_diagnostics
 from overlay import Overlay
 import asr
 import inject
 import notify
+import punct
 from hotkey import PTT
 
-if not ensure_single_instance():
+_SELFTEST = "--punct-selftest" in sys.argv
+if not ensure_single_instance() and not _SELFTEST:
     _trace("another instance already running -> exit"
            + (" (--settings signaled)" if "--settings" in sys.argv else ""))
     if "--settings" in sys.argv:
@@ -48,13 +50,21 @@ if not ensure_single_instance():
             _k.CloseHandle(_h)
     sys.exit(0)
 
-logging.basicConfig(
-    level=logging.INFO,
-    filename=str(LOG_FILE),
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    encoding="utf-8",
-)
+_LOG_FMT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+_root_log = logging.getLogger()
+_root_log.setLevel(logging.INFO)
+for _lp in (LOG_FILE, DESKTOP_LOG):  # APPDATA + a copy on the Desktop for sharing
+    try:
+        _h = logging.FileHandler(str(_lp), encoding="utf-8")
+        _h.setFormatter(logging.Formatter(_LOG_FMT))
+        _root_log.addHandler(_h)
+    except OSError:
+        pass
 log = logging.getLogger("hexvox")
+
+import platform as _plat
+log.info("=== HexVox session start: host=%s os=%s py=%s frozen=%s ===",
+         _plat.node(), _plat.platform(), _plat.python_version(), paths.is_frozen())
 
 MAX_CHUNK = 20.0  # seconds per decode pass for long holds
 
@@ -72,6 +82,7 @@ class HexVox:
         self.overlay = None
         self.recorder = None
         self.engine = asr.Engine(self.cfg.model, self.cfg.num_threads)
+        self.punct = punct.Punctuator(self.cfg.num_threads)
         self.ptt = None
         self.settings_win = None
         self.tray = None
@@ -93,6 +104,12 @@ class HexVox:
         )
         self.ptt.start()
 
+        # audio env snapshot + mic probe (registers app under Windows
+        # privacy settings and records the exact failure reason, if any)
+        threading.Thread(target=log_diagnostics,
+                         args=(self.cfg.audio_device,), daemon=True,
+                         name="audio-diag").start()
+
         threading.Thread(target=self._worker, daemon=True, name="asr-worker").start()
         self._start_tray()
 
@@ -112,6 +129,13 @@ class HexVox:
             notify.notify("Нужна модель",
                           f"Модель «{self.cfg.model}» не скачана. "
                           "Открой настройки → СКАЧАТЬ МОДЕЛЬ.")
+
+        # warm the punctuation model in the background so the first dictation
+        # after start isn't slowed by the one-time ONNX load (~3s)
+        spec = punct.LEVELS.get(self.cfg.punct_level)
+        if spec and spec[0] not in (None, "eco") and punct.Punctuator.is_downloaded(spec[0]):
+            threading.Thread(target=self._load_punct, args=(spec[0],),
+                             daemon=True, name="punct-warm").start()
 
         self.root.after(50, self._pump)
         self.root.after(120, self._refresh_levels)
@@ -138,6 +162,7 @@ class HexVox:
                     checked=lambda item: bool(self.cfg.beep)),
                 pystray.MenuItem(
                     f"Хоткей: {self.cfg.hotkey}", lambda: self.root.after(0, self.open_settings)),
+                pystray.MenuItem("Открыть лог", self._open_log),
                 pystray.MenuItem("Выход", self.quit),
             )
 
@@ -172,6 +197,19 @@ class HexVox:
         except Exception:  # noqa: BLE001
             pass
         self.root.after(0, self.root.destroy)
+
+    def _open_log(self):
+        """Refresh the audio snapshot, then open hexvox.log for sharing."""
+        try:
+            log_diagnostics(self.cfg.audio_device)
+        except Exception:  # noqa: BLE001
+            log.exception("diagnostics failed")
+        try:
+            import os
+            os.startfile(str(DESKTOP_LOG))
+        except OSError:
+            notify.notify("Лог", f"Не удалось открыть {DESKTOP_LOG}. "
+                                 f"Резервная копия: {LOG_FILE}")
 
     # ---------------- PTT flow (runs on tk thread) ----------------
     def _pump(self):
@@ -220,8 +258,11 @@ class HexVox:
             self._beep(1150, 70)
         else:
             self.overlay.show_result(False, "НЕТ ДОСТУПА К МИКРОФОНУ")
+            err = self.recorder.last_error or "неизвестная ошибка"
+            log.error("mic unavailable: %s", err)
             notify.notify("Микрофон", "Не удалось открыть микрофон. Проверь устройство "
-                                      "в настройках и права Windows.")
+                                      "в настройках и права Windows.\n\nПодробности — "
+                                      "в логе %APPDATA%\\hexvox\\hexvox.log")
 
     def _on_release(self):
         if not self.recorder.recording:
@@ -251,6 +292,11 @@ class HexVox:
                     parts.append(self.engine.decode(seg))
                 text = " ".join(p for p in parts if p).strip()
                 log.info("decode %.2fs: %r", time.time() - t0, text[:120])
+                level = self.cfg.punct_level
+                if level != "off" and text:
+                    tp = time.time()
+                    text = punct.restore(text, level, self.punct, self.cfg.num_threads)
+                    log.info("punct[%s] %.3fs: %r", level, time.time() - tp, text[:120])
                 self.result.put(("ok", text))
             except Exception as e:  # noqa: BLE001
                 log.exception("decode failed")
@@ -291,6 +337,12 @@ class HexVox:
             self.root.after(0, lambda: self.overlay.show_result(False, "ЗАГРУЗКА МОДЕЛИ: ОШИБКА"))
             notify.notify("Ошибка модели", str(e))
 
+    def _load_punct(self, which):
+        try:
+            self.punct._ensure(which)
+        except Exception as e:  # noqa: BLE001
+            log.exception("punct model load failed: %s", which)
+
     def _beep(self, freq, ms):
         if self.cfg.beep:
             threading.Thread(target=winsound.Beep, args=(freq, ms), daemon=True).start()
@@ -319,6 +371,42 @@ class HexVox:
             if asr.is_downloaded(self.cfg.model):
                 threading.Thread(target=self._load_model, args=(self.cfg.model,),
                                  daemon=True).start()
+        spec = punct.LEVELS.get(self.cfg.punct_level)
+        if spec and spec[0] not in (None, "eco") and punct.Punctuator.is_downloaded(spec[0]):
+            self.warm_punct(spec[0])
+
+    def warm_punct(self, which):
+        threading.Thread(target=self._load_punct, args=(which,), daemon=True,
+                         name="punct-warm").start()
+
+
+def _selftest():
+    """Headless check of the frozen bundle: load punct ONNX + ASR, log results, exit.
+    Run: HexVox.exe --punct-selftest  (then read %APPDATA%\\hexvox\\hexvox.log)"""
+    import time
+    import numpy as np
+    log.info("SELFTEST begin (frozen=%s)", paths.is_frozen())
+    try:
+        pu = punct.Punctuator(2)
+        for which in ("small", "base"):
+            if punct.Punctuator.is_downloaded(which):
+                t0 = time.time()
+                pu._ensure(which)
+                out = pu.restore_model(which, "привет как дела все хорошо давай проверим", 0.5)
+                log.info("SELFTEST punct %s load+infer %.2fs -> %r", which, time.time() - t0, out)
+            else:
+                log.info("SELFTEST punct %s not downloaded", which)
+    except Exception:  # noqa: BLE001
+        log.exception("SELFTEST punct failed")
+    try:
+        mid = "gigaam-v3-ru" if asr.is_downloaded("gigaam-v3-ru") else "gigaam-multilingual"
+        eng = asr.Engine(mid, 2)
+        eng.load(mid)
+        eng.decode(np.zeros(1600, dtype=np.float32))
+        log.info("SELFTEST asr %s ok", mid)
+    except Exception:  # noqa: BLE001
+        log.exception("SELFTEST asr failed")
+    log.info("SELFTEST DONE")
 
 
 def main():
@@ -329,6 +417,9 @@ def main():
 
     sys.excepthook = _hook
     _trace("main() begin")
+    if _SELFTEST:
+        _selftest()
+        return
     app = HexVox()
     if "--settings" in sys.argv:
         app.root.after(600, app.open_settings)

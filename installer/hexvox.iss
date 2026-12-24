@@ -3,7 +3,7 @@
 ; Compile:  ISCC.exe installer\hexvox.iss
 
 #define MyAppName "HexVox"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "local"
 #define MyAppExeName "HexVox.exe"
 
@@ -40,11 +40,16 @@ Source: "payload\app\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdir
 ; GigaAM models -> %APPDATA%\hexvox\models (kept on uninstall; app re-downloads if missing)
 Source: "payload\models\gigaam-multilingual\*"; DestDir: "{userappdata}\hexvox\models\gigaam-multilingual"; Flags: ignoreversion uninsneveruninstall skipifsourcedoesntexist; Components: models_multi
 Source: "payload\models\gigaam-v3-ru\*"; DestDir: "{userappdata}\hexvox\models\gigaam-v3-ru"; Flags: ignoreversion uninsneveruninstall skipifsourcedoesntexist; Components: models_v3
+; Punctuation models (ModernBERT int8 ONNX) -> %APPDATA%\hexvox\models\punct-*
+Source: "payload\models\punct-mmbert-small\*"; DestDir: "{userappdata}\hexvox\models\punct-mmbert-small"; Flags: recursesubdirs createallsubdirs ignoreversion uninsneveruninstall skipifsourcedoesntexist; Components: punct_small
+Source: "payload\models\punct-mmbert-base\*"; DestDir: "{userappdata}\hexvox\models\punct-mmbert-base"; Flags: recursesubdirs createallsubdirs ignoreversion uninsneveruninstall skipifsourcedoesntexist; Components: punct_base
 
 [Components]
 Name: "main"; Description: "HexVox (ядро приложения)"; Flags: fixed
 Name: "models_multi"; Description: "Модель GigaAM Multilingual (RU + английские термины)"; Flags: checkablealone
 Name: "models_v3"; Description: "Модель GigaAM v3 (только русский, точнее для RU)"; Flags: checkablealone
+Name: "punct_small"; Description: "Пунктуация «Баланс» (small, ~300 MB, рекомендуемый уровень)"; Flags: checkablealone
+Name: "punct_base"; Description: "Пунктуация «Максимум» (base, ~500 MB, точнее, но крупнее)"; Flags: checkablealone
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
